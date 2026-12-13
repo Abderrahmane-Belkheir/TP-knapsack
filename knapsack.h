@@ -5,7 +5,7 @@
 #include <vector>
 
 struct Item {
-    int id;              // position in the dataset, starting at 0
+    int id;              // item number as given in the dataset
     long long value;
     long long weight;
 };
