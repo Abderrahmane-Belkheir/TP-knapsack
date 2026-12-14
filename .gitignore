@@ -1,2 +1,6 @@
 Project-instructions.pdf
 knapsack_dataset_students/
+results.csv
+solutions.csv
+*.tmp
+*.exe
