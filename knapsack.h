@@ -13,9 +13,6 @@ struct Item {
 struct Instance {
     std::vector<Item> items;
     long long capacity;
-    std::string name;
-    std::string family;
-    int replicate;
 };
 
 struct Pick {
@@ -29,7 +26,7 @@ struct Result {
 };
 
 // loader.cpp
-std::vector<Instance> loadInstances(const std::string& folder);
+Instance loadInstance(const std::string& path);
 
 // dfs.cpp
 Result dfsRecursive(const Instance& in);
