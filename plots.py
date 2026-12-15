@@ -31,12 +31,16 @@ def read_results(path):
     return rows
 
 
-def solved_by_all(rows, names):
+def fully_solved_sizes(rows, names):
     solved = defaultdict(set)
+    instances = defaultdict(set)
     for row in rows:
+        instances[row["n"]].add(row["instance"])
         if row["status"] == "ok":
             solved[row["instance"]].add(row["algorithm"])
-    return [row for row in rows if set(names) <= solved[row["instance"]]]
+    sizes = {n for n, found in instances.items()
+             if all(set(names) <= solved[name] for name in found)}
+    return [row for row in rows if row["n"] in sizes]
 
 
 def series(rows, name, column):
@@ -48,14 +52,13 @@ def series(rows, name, column):
     points = []
     for n in sorted(groups):
         values = [float(row[column]) for row in groups[n] if row["status"] == "ok"]
-        if values:
-            points.append((n, sum(values) / len(values), len(values) == len(groups[n])))
+        if values and len(values) == len(groups[n]):
+            points.append((n, sum(values) / len(values)))
     return points
 
 
 def draw(data, path, title, ylabel, log_y=True):
     figure, axes = plt.subplots(figsize=(8, 5))
-    partial_shown = False
 
     for name, points in data.items():
         if log_y:
@@ -65,12 +68,6 @@ def draw(data, path, title, ylabel, log_y=True):
         label, color, line, marker = STYLES[name]
         axes.plot([p[0] for p in points], [p[1] for p in points], color=color,
                   linestyle=line, linewidth=2, marker=marker, markersize=7, label=label)
-        partial = [p for p in points if not p[2]]
-        if partial:
-            partial_shown = True
-            axes.plot([p[0] for p in partial], [p[1] for p in partial], linestyle="none",
-                      marker=marker, markersize=7, markerfacecolor="white",
-                      markeredgecolor=color, markeredgewidth=1.5)
 
     if not axes.lines:
         plt.close(figure)
@@ -89,10 +86,57 @@ def draw(data, path, title, ylabel, log_y=True):
     axes.grid(True, color="#e5e5e5", linewidth=0.8)
     axes.spines[["top", "right"]].set_visible(False)
     axes.legend(frameon=False)
-    if partial_shown:
-        figure.text(0.01, 0.01, "Hollow marker: average of the solved instances only",
-                    fontsize=8, color="#555555")
+    figure.text(0.01, 0.01, "A point is shown only where every instance of that size was solved",
+                fontsize=8, color="#555555")
     figure.tight_layout(rect=(0, 0.03, 1, 1))
+    figure.savefig(path, dpi=200)
+    plt.close(figure)
+
+
+FAILED = {"timeout", "out_of_memory", "too_large"}
+FAMILY_ALGORITHMS = EXHAUSTIVE + ["dp_bottom_up"]
+
+
+def draw_families(rows, path):
+    families = sorted({row["family"] for row in rows})
+    columns = 5
+    lines = -(-len(families) // columns)
+    figure, grid = plt.subplots(lines, columns, figsize=(18, 4 * lines), sharex=True,
+                                sharey=True, squeeze=False)
+
+    for axes, family in zip(grid.flat, families):
+        subset = [row for row in rows if row["family"] == family]
+        for rank, name in enumerate(FAMILY_ALGORITHMS):
+            label, color, line, marker = STYLES[name]
+            points = [p for p in series(subset, name, "time_ms") if p[1] > 0]
+            axes.plot([p[0] for p in points], [p[1] for p in points], color=color,
+                      linestyle=line, linewidth=2, marker=marker, markersize=6)
+            failed = sorted({row["n"] for row in subset
+                             if row["algorithm"] == name and row["status"] in FAILED})
+            axes.plot(failed, [0.95 - 0.07 * rank] * len(failed), linestyle="none", marker="x", markersize=9,
+                      markeredgewidth=2, color=color, transform=axes.get_xaxis_transform())
+        axes.set_xscale("log")
+        axes.set_yscale("log")
+        axes.set_title(family.replace("_", " "), fontsize=10)
+        axes.grid(True, color="#e5e5e5", linewidth=0.8)
+        axes.spines[["top", "right"]].set_visible(False)
+
+    for axes in grid.flat[len(families):]:
+        axes.set_visible(False)
+    for axes in grid[-1]:
+        axes.set_xlabel("Number of items n (log scale)")
+    for axes in grid[:, 0]:
+        axes.set_ylabel("Time (ms, log scale)")
+
+    handles = [plt.Line2D([], [], color=STYLES[name][1], linestyle=STYLES[name][2],
+                          marker=STYLES[name][3], linewidth=2) for name in FAMILY_ALGORITHMS]
+    handles.append(plt.Line2D([], [], color="#333333", linestyle="none", marker="x",
+                              markeredgewidth=2))
+    names = [STYLES[name][0] for name in FAMILY_ALGORITHMS] + ["x: failed (timeout or limit)"]
+    figure.suptitle("Exhaustive search and DP, one instance per family", y=0.99, fontsize=14)
+    figure.legend(handles, names, loc="upper center", bbox_to_anchor=(0.5, 0.95), ncol=5,
+                  frameon=False)
+    figure.tight_layout(rect=(0, 0, 1, 0.89))
     figure.savefig(path, dpi=200)
     plt.close(figure)
 
@@ -147,8 +191,9 @@ def main():
     draw(times(DYNAMIC, rows), output / "2_dp_time.png",
          "Dynamic programming: execution time", "Average time (ms, log scale)")
     both = EXHAUSTIVE + DYNAMIC
-    draw(times(both, solved_by_all(rows, both)), output / "3_exhaustive_vs_dp.png",
-         "Exhaustive search vs DP (instances solved by all)", "Average time (ms, log scale)")
+    draw(times(both, fully_solved_sizes(rows, both)), output / "3_exhaustive_vs_dp.png",
+         "Exhaustive search vs DP (sizes fully solved by all)", "Average time (ms, log scale)")
+    draw_families(rows, output / "1b_exhaustive_by_family.png")
     draw(times(GREEDY, rows), output / "4_greedy_time.png",
          "Greedy strategies: execution time", "Average time (ms, log scale)")
 
