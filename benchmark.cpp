@@ -216,12 +216,31 @@ static bool failed(const std::string& status) {
 }
 
 struct Group {
+    int n = 0;
     int attempts = 0;
     int failures = 0;
+    bool gaveUp = false;
 };
 
-static std::string groupKey(const std::string& algorithm, const std::string& family, int n) {
-    return algorithm + "|" + family + "|" + std::to_string(n);
+static std::string groupKey(const std::string& algorithm, const std::string& family) {
+    return algorithm + "|" + family;
+}
+
+static void record(Group& group, int n, const std::string& status) {
+    if (status == "not_attempted") {
+        group.gaveUp = true;
+        return;
+    }
+    if (group.n != n) {
+        group.n = n;
+        group.attempts = 0;
+        group.failures = 0;
+    }
+    ++group.attempts;
+    if (failed(status)) ++group.failures;
+    if (group.attempts >= attemptsBeforeGivingUp && group.failures == group.attempts) {
+        group.gaveUp = true;
+    }
 }
 
 static void readPrevious(const std::string& path, std::set<std::string>& done,
@@ -237,11 +256,7 @@ static void readPrevious(const std::string& path, std::set<std::string>& done,
         if (fields.size() < 6) continue;
 
         done.insert(fields[0] + "," + fields[4]);
-        if (fields[5] != "not_attempted") {
-            Group& group = groups[groupKey(fields[4], fields[1], std::stoi(fields[2]))];
-            ++group.attempts;
-            if (failed(fields[5])) ++group.failures;
-        }
+        record(groups[groupKey(fields[4], fields[1])], std::stoi(fields[2]), fields[5]);
     }
 }
 
@@ -283,12 +298,11 @@ int main(int argc, char** argv) {
                     const Algorithm& algorithm = algorithms[i];
                     if (done.count(instance.name + "," + algorithm.name)) continue;
 
-                    Group& group = groups[groupKey(algorithm.name, instance.family, n)];
+                    Group& group = groups[groupKey(algorithm.name, instance.family)];
                     results << instance.name << ',' << instance.family << ',' << n << ','
                             << instance.capacity << ',' << algorithm.name << ',';
 
-                    if (group.attempts >= attemptsBeforeGivingUp &&
-                        group.failures == group.attempts) {
+                    if (group.gaveUp) {
                         results << "not_attempted,,,,\n";
                         results.flush();
                         continue;
@@ -301,9 +315,12 @@ int main(int argc, char** argv) {
                         announced = true;
                     }
 
+                    std::cout << "  " << algorithm.name << " ... " << std::flush;
                     const Outcome outcome = runWithLimit(i);
-                    ++group.attempts;
-                    if (failed(outcome.status)) ++group.failures;
+                    std::cout << outcome.status;
+                    if (outcome.status == "ok") std::cout << ' ' << outcome.timeMs << " ms";
+                    std::cout << std::endl;
+                    record(group, n, outcome.status);
                     results << outcome.status << ',';
 
                     if (outcome.status != "ok") {
