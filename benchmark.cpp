@@ -176,53 +176,127 @@ static std::vector<std::pair<int, std::string>> findFolders(const std::string& r
     return folders;
 }
 
+struct Options {
+    std::string root = "knapsack_dataset_students";
+    std::string out = "results.csv";
+    std::string solutions = "solutions.csv";
+    std::set<std::string> names;
+    int perFamily = 0;
+    int saveSolutions = 1;
+    int repetitions = 3;
+    int limitSeconds = 20;
+    int minN = 0;
+    int maxN = 1000000;
+};
+
+static void addNames(std::set<std::string>& names, const std::string& text) {
+    const std::map<std::string, std::vector<std::string>> groups = {
+        {"exhaustive", {"dfs_recursive", "dfs_iterative", "bfs"}},
+        {"dp", {"dp_top_down", "dp_bottom_up"}},
+        {"greedy", {"greedy_value", "greedy_weight", "greedy_ratio"}},
+    };
+
+    std::istringstream stream(text);
+    std::string word;
+    while (std::getline(stream, word, ',')) {
+        if (word == "all") {
+            for (const Algorithm& algorithm : algorithms) names.insert(algorithm.name);
+        } else if (groups.count(word)) {
+            names.insert(groups.at(word).begin(), groups.at(word).end());
+        } else if (std::any_of(algorithms.begin(), algorithms.end(),
+                               [&](const Algorithm& a) { return a.name == word; })) {
+            names.insert(word);
+        } else {
+            throw std::invalid_argument("unknown algorithm: " + word);
+        }
+    }
+}
+
+static Options parseOptions(int argc, char** argv) {
+    Options options;
+    for (int i = 1; i < argc; ++i) {
+        const std::string flag = argv[i];
+        if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
+        const std::string value = argv[++i];
+
+        if (flag == "--root") options.root = value;
+        else if (flag == "--out") options.out = value;
+        else if (flag == "--solutions") options.solutions = value;
+        else if (flag == "--algos") addNames(options.names, value);
+        else if (flag == "--per-family") options.perFamily = std::stoi(value);
+        else if (flag == "--save-solutions") options.saveSolutions = std::stoi(value);
+        else if (flag == "--reps") options.repetitions = std::stoi(value);
+        else if (flag == "--limit") options.limitSeconds = std::stoi(value);
+        else if (flag == "--min-n") options.minN = std::stoi(value);
+        else if (flag == "--max-n") options.maxN = std::stoi(value);
+        else throw std::invalid_argument("unknown option: " + flag);
+    }
+    if (options.names.empty()) addNames(options.names, "all");
+    if (options.repetitions < 1 || options.limitSeconds < 1) {
+        throw std::invalid_argument("--reps and --limit must be positive");
+    }
+    return options;
+}
+
+static std::set<std::string> readDone(const std::string& path) {
+    std::set<std::string> done;
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    while (std::getline(in, line)) {
+        std::vector<std::string> fields;
+        std::istringstream stream(line);
+        std::string field;
+        while (std::getline(stream, field, ',')) fields.push_back(field);
+        if (fields.size() > 5 && fields[5] != "skipped") done.insert(fields[0] + "," + fields[4]);
+    }
+    return done;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--run") {
         return runChild(std::stoul(argv[2]), std::stoi(argv[3]));
     }
 
     try {
-        const std::string root = argc > 1 ? argv[1] : "knapsack_dataset_students";
-        const int perFamily = argc > 2 ? std::stoi(argv[2]) : 1;
-        const int repetitions = argc > 3 ? std::stoi(argv[3]) : 3;
-        const int limitSeconds = argc > 4 ? std::stoi(argv[4]) : 60;
-        const int maxN = argc > 5 ? std::stoi(argv[5]) : 10000;
-        if (perFamily < 1 || repetitions < 1 || limitSeconds < 1) {
-            throw std::invalid_argument("arguments must be positive");
+        const Options options = parseOptions(argc, argv);
+        const std::set<std::string> done = readDone(options.out);
+        const bool newFile = !fs::exists(options.out);
+        const bool newSolutions = !fs::exists(options.solutions);
+
+        std::ofstream results(options.out, std::ios::app);
+        std::ofstream solutions(options.solutions, std::ios::app);
+        if (!results || !solutions) throw std::runtime_error("cannot open output files");
+        if (newFile) {
+            results << "instance,family,n,capacity,algorithm,status,time_ms,memory_mb,value,valid\n";
         }
+        if (newSolutions) solutions << "instance,algorithm,items\n";
 
-        std::ofstream results("results.csv");
-        std::ofstream solutions("solutions.csv");
-        results << "instance,family,n,capacity,algorithm,status,time_ms,memory_mb,value,valid\n";
-        solutions << "instance,algorithm,items\n";
-
-        std::set<std::pair<std::string, std::string>> gaveUp;
-
-        for (const auto& [n, folder] : findFolders(root)) {
-            if (n > maxN) break;
-            std::map<std::string, int> taken;
+        for (const auto& [n, folder] : findFolders(options.root)) {
+            if (n < options.minN || n > options.maxN) continue;
+            std::map<std::string, int> seen;
 
             for (const Instance& instance : loadInstances(folder)) {
-                if (taken[instance.family] >= perFamily) continue;
-                ++taken[instance.family];
-                writeInstance(instance);
-                std::cout << instance.name << " n=" << n << ' ' << instance.family << std::endl;
+                const int index = seen[instance.family]++;
+                if (options.perFamily > 0 && index >= options.perFamily) continue;
 
+                bool announced = false;
                 double optimum = -1;
+
                 for (std::size_t i = 0; i < algorithms.size(); ++i) {
                     const Algorithm& algorithm = algorithms[i];
-                    const auto key = std::make_pair(algorithm.name, instance.family);
+                    if (!options.names.count(algorithm.name)) continue;
+                    if (done.count(instance.name + "," + algorithm.name)) continue;
 
-                    Outcome outcome;
-                    if (gaveUp.count(key)) {
-                        outcome.status = "skipped";
-                    } else {
-                        outcome = runWithLimit(i, repetitions, limitSeconds);
+                    if (!announced) {
+                        writeInstance(instance);
+                        std::cout << instance.name << " n=" << n << ' ' << instance.family
+                                  << std::endl;
+                        announced = true;
                     }
-                    if (outcome.status == "timeout" || outcome.status == "out_of_memory" ||
-                        outcome.status == "too_large") {
-                        gaveUp.insert(key);
-                    }
+
+                    const Outcome outcome = runWithLimit(i, options.repetitions,
+                                                         options.limitSeconds);
 
                     results << instance.name << ',' << instance.family << ',' << n << ','
                             << instance.capacity << ',' << algorithm.name << ','
@@ -230,18 +304,23 @@ int main(int argc, char** argv) {
 
                     if (outcome.status != "ok") {
                         results << ',' << outcome.memoryMb << ",,\n";
+                        results.flush();
                         continue;
                     }
 
                     const bool valid = isValid(instance, outcome.result, algorithm.fractional);
                     results << std::setprecision(10) << outcome.timeMs << ',' << outcome.memoryMb
                             << ',' << outcome.result.value << ',' << valid << '\n';
+                    results.flush();
 
-                    solutions << instance.name << ',' << algorithm.name << ',';
-                    for (const Pick& pick : outcome.result.picks) {
-                        solutions << pick.id << ':' << pick.fraction << ';';
+                    if (index < options.saveSolutions) {
+                        solutions << instance.name << ',' << algorithm.name << ',';
+                        for (const Pick& pick : outcome.result.picks) {
+                            solutions << pick.id << ':' << pick.fraction << ';';
+                        }
+                        solutions << '\n';
+                        solutions.flush();
                     }
-                    solutions << '\n';
 
                     if (!algorithm.fractional) {
                         if (optimum < 0) optimum = outcome.result.value;
@@ -250,8 +329,6 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                results.flush();
-                solutions.flush();
             }
         }
         std::remove(inputFile);
