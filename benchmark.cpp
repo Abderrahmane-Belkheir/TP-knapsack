@@ -156,6 +156,8 @@ static Outcome runWithLimit(std::size_t index) {
     if (GetProcessMemoryInfo(process.hProcess, &memory, sizeof(memory))) {
         outcome.memoryMb = memory.PeakWorkingSetSize / (1024.0 * 1024.0);
     }
+    DWORD exitCode = 0;
+    GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(job);
@@ -167,7 +169,11 @@ static Outcome runWithLimit(std::size_t index) {
 
     std::ifstream in(outputFile);
     if (!(in >> outcome.status)) {
-        outcome.status = "crash";
+        const bool memoryExit = exitCode == 0xC00000FD || exitCode == 0xC0000017 ||
+                                exitCode == 0xC000012D;
+        const bool atLimit = outcome.memoryMb * 1024.0 * 1024.0 >=
+                             0.9 * static_cast<double>(limits.ProcessMemoryLimit);
+        outcome.status = memoryExit && atLimit ? "out_of_memory" : "crash";
         return outcome;
     }
     if (outcome.status == "ok") {
