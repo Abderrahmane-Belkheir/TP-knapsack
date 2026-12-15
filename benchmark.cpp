@@ -107,9 +107,27 @@ static int runChild(std::size_t index) {
     return 0;
 }
 
+static SIZE_T memoryBudget() {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    GlobalMemoryStatusEx(&status);
+    const double budget = static_cast<double>(status.ullAvailPhys) * 0.8;
+    return static_cast<SIZE_T>(std::max(budget, 256.0 * 1024 * 1024));
+}
+
 static Outcome runWithLimit(std::size_t index) {
     Outcome outcome;
     std::remove(outputFile);
+
+    HANDLE job = CreateJobObjectA(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.ProcessMemoryLimit = memoryBudget();
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                                         sizeof(limits))) {
+        throw std::runtime_error("cannot set the memory limit");
+    }
 
     char program[MAX_PATH];
     GetModuleFileNameA(nullptr, program, MAX_PATH);
@@ -118,10 +136,15 @@ static Outcome runWithLimit(std::size_t index) {
     STARTUPINFOA startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessA(nullptr, &command[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr,
-                        &startup, &process)) {
+    if (!CreateProcessA(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
+                        nullptr, &startup, &process)) {
         throw std::runtime_error("cannot start child process");
     }
+    if (!AssignProcessToJobObject(job, process.hProcess)) {
+        TerminateProcess(process.hProcess, 1);
+        throw std::runtime_error("cannot apply the memory limit");
+    }
+    ResumeThread(process.hThread);
 
     const DWORD wait = WaitForSingleObject(process.hProcess, limitSeconds * 1000);
     if (wait == WAIT_TIMEOUT) {
@@ -135,6 +158,7 @@ static Outcome runWithLimit(std::size_t index) {
     }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    CloseHandle(job);
 
     if (wait == WAIT_TIMEOUT) {
         outcome.status = "timeout";
