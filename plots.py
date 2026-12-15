@@ -93,7 +93,7 @@ def draw(data, path, title, ylabel, log_y=True):
     plt.close(figure)
 
 
-FAILED = {"timeout", "out_of_memory", "too_large"}
+FAILED = {"timeout", "out_of_memory", "too_large", "crash", "error"}
 FAMILY_ALGORITHMS = EXHAUSTIVE + ["dp_bottom_up"]
 
 
@@ -133,12 +133,25 @@ def draw_families(rows, path):
     handles.append(plt.Line2D([], [], color="#333333", linestyle="none", marker="x",
                               markeredgewidth=2))
     names = [STYLES[name][0] for name in FAMILY_ALGORITHMS] + ["x: failed (timeout or limit)"]
-    figure.suptitle("Exhaustive search and DP, one instance per family", y=0.99, fontsize=14)
+    figure.suptitle("Exhaustive search and DP, average per family", y=0.99, fontsize=14)
     figure.legend(handles, names, loc="upper center", bbox_to_anchor=(0.5, 0.95), ncol=5,
                   frameon=False)
     figure.tight_layout(rect=(0, 0, 1, 0.89))
     figure.savefig(path, dpi=200)
     plt.close(figure)
+
+
+def count_disagreements(rows):
+    exact = set(EXHAUSTIVE + DYNAMIC)
+    values = defaultdict(set)
+    for row in rows:
+        if row["algorithm"] in exact and row["status"] == "ok":
+            values[row["instance"]].add(float(row["value"]))
+    compared = sum(1 for found in values.values() if len(found) >= 1)
+    different = [name for name, found in values.items() if len(found) > 1]
+    print(f"instances with exact results: {compared}, disagreeing: {len(different)}")
+    for name in different[:10]:
+        print("  disagreement:", name)
 
 
 def quality_gap(rows):
@@ -182,6 +195,7 @@ def main():
     output = Path(sys.argv[2] if len(sys.argv) > 2 else "figures")
     output.mkdir(parents=True, exist_ok=True)
     rows = read_results(source)
+    count_disagreements(rows)
 
     def times(names, subset):
         return {name: series(subset, name, "time_ms") for name in names}
