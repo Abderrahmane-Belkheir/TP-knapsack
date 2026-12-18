@@ -1,497 +1,807 @@
+
 #define NOMINMAX
-#include <windows.h>
-#include <psapi.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "Psapi.lib")
-#endif
 
 #include <algorithm>
-#include <chrono>
-#include <cmath>
 #include <cctype>
-#include <cstdio>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
-#include <new>
 #include <set>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
+#include <climits>
 
 #include "knapsack.h"
 
 namespace fs = std::filesystem;
 
-struct Algorithm {
-    const char* name;
-    Result (*run)(const Instance&);
-    bool fractional;
-    DWORD timeLimitMs;
-};
-
-static const std::vector<Algorithm> algorithms = {
-    {"dfs_recursive", dfsRecursive, false, 60'000},
-    {"dfs_iterative", dfsIterative, false, 60'000},
-    {"bfs", bfs, false, 60'000},
-    {"dp_top_down", dpTopDown, false, 120'000},
-    {"dp_bottom_up", dpBottomUp, false, 120'000},
-    {"greedy_value", greedyByValue, true, 10'000},
-    {"greedy_weight", greedyByWeight, true, 10'000},
-    {"greedy_ratio", greedyByRatio, true, 10'000},
-};
-
 static constexpr const char* DATASET_FOLDER = "knapsack_dataset_students";
 static constexpr const char* RESULTS_FILE = "results.csv";
 static constexpr const char* SOLUTIONS_FILE = "solutions.csv";
-static constexpr const char* INPUT_FILE = "bench_in.tmp";
-static constexpr const char* OUTPUT_FILE = "bench_out.tmp";
-static constexpr int MAX_REPETITIONS = 3;
-static constexpr double REPETITION_BUDGET_MS = 2'000.0;
-static constexpr int SAVED_SOLUTIONS_PER_FAMILY = 1;
 
-struct Outcome {
+struct Algorithm {
+    const char* name;
+    bool fractional;
+};
+
+static const std::vector<Algorithm> algorithms = {
+    {"dfs_recursive", false},
+    {"dfs_iterative", false},
+    {"bfs", false},
+    {"dp_top_down", false},
+    {"dp_bottom_up", false},
+    {"greedy_value", true},
+    {"greedy_weight", true},
+    {"greedy_ratio", true}
+};
+
+struct ResultRow {
+    std::string instance;
+    std::string family;
+    std::string algorithm;
     std::string status;
     double timeMs = 0.0;
     double memoryMb = 0.0;
-    Result result{0.0, {}};
+    double value = 0.0;
+    std::string benchmarkValid;
+    long long capacity = -1;
+    int n = -1;
 };
 
-struct GroupState {
-    bool stopped = false;
+struct Validation {
+    std::string instance;
+    std::string family;
+    std::string algorithm;
+    std::string benchmarkStatus;
+    std::string validationStatus;
+    std::string message;
+
+    double reportedValue = 0.0;
+    double calculatedValue = 0.0;
+    double totalWeight = 0.0;
+    long long capacity = 0;
 };
+
+struct Pick {
+    int id;
+    double fraction;
+};
+
+using Key = std::pair<std::string, std::string>;
 
 static std::string lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
     return value;
 }
 
-static const Algorithm* findAlgorithm(const std::string& name) {
-    const std::string wanted = lower(name);
-    for (const Algorithm& algorithm : algorithms) {
-        if (wanted == algorithm.name) return &algorithm;
+static std::string trim(const std::string& value) {
+    const size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+
+    const size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+static std::string csvEscape(const std::string& value) {
+    std::string result = "\"";
+
+    for (char c : value) {
+        if (c == '"') result += "\"\"";
+        else result += c;
     }
+
+    result += '"';
+    return result;
+}
+
+// CSV parser supporting quoted fields and escaped quotes.
+static std::vector<std::string> parseCSVLine(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string field;
+    bool quoted = false;
+
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+
+        if (c == '"') {
+            if (quoted && i + 1 < line.size() && line[i + 1] == '"') {
+                field += '"';
+                ++i;
+            } else {
+                quoted = !quoted;
+            }
+        } else if (c == ',' && !quoted) {
+            fields.push_back(trim(field));
+            field.clear();
+        } else {
+            field += c;
+        }
+    }
+
+    fields.push_back(trim(field));
+    return fields;
+}
+
+static std::map<std::string, size_t> makeHeader(
+    const std::vector<std::string>& fields
+) {
+    std::map<std::string, size_t> header;
+
+    for (size_t i = 0; i < fields.size(); ++i) {
+        header[lower(trim(fields[i]))] = i;
+    }
+
+    return header;
+}
+
+static bool getField(
+    const std::vector<std::string>& row,
+    const std::map<std::string, size_t>& header,
+    const std::string& name,
+    std::string& value
+) {
+    auto it = header.find(lower(name));
+
+    if (it == header.end() || it->second >= row.size())
+        return false;
+
+    value = row[it->second];
+    return true;
+}
+
+static bool parseDouble(const std::string& text, double& value) {
+    try {
+        size_t used = 0;
+        const std::string s = trim(text);
+
+        if (s.empty()) return false;
+
+        value = std::stod(s, &used);
+
+        return used == s.size() && std::isfinite(value);
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool parseInteger(const std::string& text, long long& value) {
+    try {
+        size_t used = 0;
+        const std::string s = trim(text);
+
+        if (s.empty()) return false;
+
+        value = std::stoll(s, &used);
+
+        return used == s.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+static const Algorithm* findAlgorithm(const std::string& name) {
+    const std::string wanted = lower(trim(name));
+
+    for (const Algorithm& algorithm : algorithms) {
+        if (wanted == algorithm.name)
+            return &algorithm;
+    }
+
     return nullptr;
 }
 
-static void writeInstance(const Instance& instance) {
-    std::ofstream out(INPUT_FILE, std::ios::trunc);
-    if (!out) throw std::runtime_error("cannot create temporary instance file");
-    out << instance.capacity << ' ' << instance.items.size() << '\n';
-    for (const Item& item : instance.items) {
-        out << item.id << ' ' << item.value << ' ' << item.weight << '\n';
-    }
-    if (!out) throw std::runtime_error("failed writing temporary instance file");
-}
-
-static Instance readInstance() {
-    std::ifstream in(INPUT_FILE);
-    if (!in) throw std::runtime_error("cannot open temporary instance file");
-
-    Instance instance{};
-    std::size_t count = 0;
-    in >> instance.capacity >> count;
-    instance.items.resize(count);
-    for (Item& item : instance.items) {
-        in >> item.id >> item.value >> item.weight;
-    }
-    if (!in) throw std::runtime_error("invalid temporary instance file");
-    return instance;
-}
-
-static int runChild(const Algorithm& algorithm) {
-    try {
-        const Instance instance = readInstance();
-        Result result{0.0, {}};
-        double totalMs = 0.0;
-        int runs = 0;
-
-        do {
-            const auto start = std::chrono::steady_clock::now();
-            result = algorithm.run(instance);
-            const auto finish = std::chrono::steady_clock::now();
-            totalMs += std::chrono::duration<double, std::milli>(finish - start).count();
-            ++runs;
-        } while (runs < MAX_REPETITIONS && totalMs < REPETITION_BUDGET_MS);
-
-        std::ofstream out(OUTPUT_FILE, std::ios::trunc);
-        if (!out) return 10;
-        out << "ok\n" << std::setprecision(17)
-            << totalMs / runs << ' ' << result.value << ' ' << result.picks.size() << '\n';
-        for (const Pick& pick : result.picks) {
-            out << pick.id << ' ' << std::setprecision(17) << pick.fraction << '\n';
-        }
-        return out ? 0 : 11;
-    } catch (const std::bad_alloc&) {
-        std::ofstream out(OUTPUT_FILE, std::ios::trunc);
-        out << "out_of_memory\n";
-        return 20;
-    } catch (const std::length_error&) {
-        std::ofstream out(OUTPUT_FILE, std::ios::trunc);
-        out << "too_large\n";
-        return 21;
-    } catch (const std::exception&) {
-        std::ofstream out(OUTPUT_FILE, std::ios::trunc);
-        out << "error\n";
-        return 22;
-    }
-}
-
-static SIZE_T getMemoryLimit() {
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (!GlobalMemoryStatusEx(&memory)) {
-        throw std::runtime_error("GlobalMemoryStatusEx failed");
-    }
-
-    const unsigned long long available = memory.ullAvailPhys;
-    const unsigned long long limit = available * 80ULL / 100ULL;
-    if (limit < 64ULL * 1024ULL * 1024ULL) {
-        throw std::runtime_error("less than 64 MB of physical memory is available");
-    }
-    return static_cast<SIZE_T>(limit);
-}
-
-static Outcome runWithLimit(const Algorithm& algorithm, const Instance& instance) {
-    Outcome outcome;
-    std::remove(OUTPUT_FILE);
-    writeInstance(instance);
-
-    HANDLE job = CreateJobObjectA(nullptr, nullptr);
-    if (!job) throw std::runtime_error("CreateJobObject failed");
-
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    limits.ProcessMemoryLimit = getMemoryLimit();
-    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
-                                 &limits, sizeof(limits))) {
-        CloseHandle(job);
-        throw std::runtime_error("SetInformationJobObject failed");
-    }
-
-    char executable[MAX_PATH]{};
-    const DWORD executableLength = GetModuleFileNameA(nullptr, executable, MAX_PATH);
-    if (executableLength == 0 || executableLength >= MAX_PATH) {
-        CloseHandle(job);
-        throw std::runtime_error("cannot determine executable path");
-    }
-
-    std::string command = "\"" + std::string(executable) + "\" --run " + algorithm.name;
-    STARTUPINFOA startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-
-    if (!CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE,
-                        CREATE_SUSPENDED, nullptr, nullptr, &startup, &process)) {
-        CloseHandle(job);
-        throw std::runtime_error("CreateProcess failed");
-    }
-
-    if (!AssignProcessToJobObject(job, process.hProcess)) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, INFINITE);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        CloseHandle(job);
-        throw std::runtime_error("AssignProcessToJobObject failed");
-    }
-
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, INFINITE);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        CloseHandle(job);
-        throw std::runtime_error("ResumeThread failed");
-    }
-
-    const DWORD waitResult = WaitForSingleObject(process.hProcess, algorithm.timeLimitMs);
-    const bool timedOut = (waitResult == WAIT_TIMEOUT);
-    if (timedOut) {
-        TerminateProcess(process.hProcess, 2);
-        WaitForSingleObject(process.hProcess, INFINITE);
-    } else if (waitResult == WAIT_FAILED) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, INFINITE);
-    }
-
-    PROCESS_MEMORY_COUNTERS_EX counters{};
-    counters.cb = sizeof(counters);
-    if (GetProcessMemoryInfo(process.hProcess,
-            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) {
-
-        outcome.memoryMb = counters.PeakPagefileUsage / (1024.0 * 1024.0);
-    }
-
-    DWORD exitCode = 0;
-    GetExitCodeProcess(process.hProcess, &exitCode);
-
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobInfo{};
-    const bool gotJobInfo = QueryInformationJobObject(job,
-        JobObjectExtendedLimitInformation, &jobInfo, sizeof(jobInfo), nullptr) != FALSE;
-
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(job);
-
-    if (timedOut) {
-        outcome.status = "timeout";
-        return outcome;
-    }
-    if (waitResult == WAIT_FAILED) {
-        outcome.status = "error";
-        return outcome;
-    }
-
-    std::ifstream in(OUTPUT_FILE);
-    if (!(in >> outcome.status)) {
-        const bool memoryException =
-            exitCode == 0xC0000017UL || 
-            exitCode == 0xC000012DUL;   
-        const bool nearLimit = gotJobInfo && limits.ProcessMemoryLimit > 0 &&
-            jobInfo.PeakProcessMemoryUsed >= limits.ProcessMemoryLimit * 95 / 100;
-        outcome.status = (memoryException || nearLimit) ? "out_of_memory" : "crash";
-        return outcome;
-    }
-
-    if (outcome.status == "ok") {
-        
-        if (exitCode != 0) {
-            outcome.status = "crash";
-            return outcome;
-        }
-        std::size_t pickCount = 0;
-        in >> outcome.timeMs >> outcome.result.value >> pickCount;
-        if (!in || pickCount > 10'000'000) {
-            outcome.status = "crash";
-            return outcome;
-        }
-        outcome.result.picks.resize(pickCount);
-        for (Pick& pick : outcome.result.picks) in >> pick.id >> pick.fraction;
-        if (!in || !std::isfinite(outcome.timeMs) || !std::isfinite(outcome.result.value))
-            outcome.status = "crash";
-    }
-    return outcome;
-}
-
-static bool isValid(const Instance& instance, const Result& result, bool fractional) {
-    std::map<int, Item> byId;
-    for (const Item& item : instance.items) byId[item.id] = item;
-
-    std::set<int> selected;
-    double totalWeight = 0.0;
-    double totalValue = 0.0;
-    for (const Pick& pick : result.picks) {
-        const auto found = byId.find(pick.id);
-        if (found == byId.end() || !selected.insert(pick.id).second) return false;
-        if (!std::isfinite(pick.fraction) || pick.fraction <= 0.0 || pick.fraction > 1.0)
-            return false;
-        if (!fractional && std::abs(pick.fraction - 1.0) > 1e-9) return false;
-        totalWeight += pick.fraction * static_cast<double>(found->second.weight);
-        totalValue += pick.fraction * static_cast<double>(found->second.value);
-    }
-
-    return totalWeight <= static_cast<double>(instance.capacity) + 1e-6 &&
-           std::abs(totalValue - result.value) <= 1e-6;
-}
-
-static std::vector<std::pair<int, std::string>> findFolders(const std::string& root) {
+// Same folder-discovery and sorting logic as the benchmark.
+static std::vector<std::pair<int, std::string>> findFolders(
+    const std::string& root
+) {
     std::vector<std::pair<int, std::string>> folders;
+
     const std::string prefix = "knapsack_n";
+
     for (const auto& entry : fs::directory_iterator(root)) {
         if (!entry.is_directory()) continue;
+
         const std::string name = entry.path().filename().string();
-        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+
+        if (name.compare(0, prefix.size(), prefix) != 0)
+            continue;
+
         const std::string suffix = name.substr(prefix.size());
+
         try {
-            std::size_t used = 0;
+            size_t used = 0;
             const int n = std::stoi(suffix, &used);
-            if (used == suffix.size()) folders.emplace_back(n, entry.path().string());
-        } catch (const std::exception&) {
-            
+
+            if (used == suffix.size()) {
+                folders.emplace_back(n, entry.path().string());
+            }
+        } catch (...) {
+            // Ignore directory names that do not contain a valid n.
         }
     }
+
     std::sort(folders.begin(), folders.end());
     return folders;
 }
 
-static void readPrevious(const std::string& path,
-                         std::set<std::string>& completed,
-                         std::map<std::string, GroupState>& stoppedGroups) {
-    std::ifstream in(path);
-    if (!in) return;
+static bool loadResults(
+    const std::string& filename,
+    std::map<Key, ResultRow>& results
+) {
+    std::ifstream in(filename);
+
+    if (!in) {
+        std::cerr << "Cannot open " << filename << '\n';
+        return false;
+    }
+
     std::string line;
-    std::getline(in, line); 
+
+    if (!std::getline(in, line)) {
+        std::cerr << "Empty results file.\n";
+        return false;
+    }
+
+    const auto header = makeHeader(parseCSVLine(line));
+
+    const std::vector<std::string> required = {
+        "instance", "family", "algorithm", "status",
+        "time_ms", "memory_mb", "value"
+    };
+
+    for (const auto& field : required) {
+        if (!header.count(field)) {
+            std::cerr << "Missing results.csv column: " << field << '\n';
+            return false;
+        }
+    }
+
+    int lineNumber = 1;
+
     while (std::getline(in, line)) {
-        std::vector<std::string> fields;
-        std::istringstream row(line);
-        std::string field;
-        while (std::getline(row, field, ',')) fields.push_back(field);
-        if (fields.size() < 6) continue;
-        const std::string instanceName = fields[0];
-        const std::string family = fields[1];
-        const std::string algorithmName = fields[4];
-        const std::string status = fields[5];
-        completed.insert(instanceName + "|" + algorithmName);
-        if (status == "timeout" || status == "out_of_memory") {
-            stoppedGroups[algorithmName + "|" + family].stopped = true;
+        ++lineNumber;
+
+        if (trim(line).empty()) continue;
+
+        const auto row = parseCSVLine(line);
+
+        ResultRow result;
+        std::string timeText, memoryText, valueText;
+        std::string capacityText, nText;
+
+        if (!getField(row, header, "instance", result.instance) ||
+            !getField(row, header, "family", result.family) ||
+            !getField(row, header, "algorithm", result.algorithm) ||
+            !getField(row, header, "status", result.status) ||
+            !getField(row, header, "time_ms", timeText) ||
+            !getField(row, header, "memory_mb", memoryText) ||
+            !getField(row, header, "value", valueText)) {
+            std::cerr << "Invalid results row at line "
+                      << lineNumber << '\n';
+            return false;
+        }
+
+        result.instance = trim(result.instance);
+        result.family = trim(result.family);
+        result.algorithm = lower(trim(result.algorithm));
+        result.status = lower(trim(result.status));
+
+        // Numeric values may be empty for unsuccessful executions.
+        if (!timeText.empty() && !parseDouble(timeText, result.timeMs)) {
+            std::cerr << "Invalid time at results line "
+                      << lineNumber << '\n';
+            return false;
+        }
+
+        if (!memoryText.empty() && !parseDouble(memoryText, result.memoryMb)) {
+            std::cerr << "Invalid memory at results line "
+                      << lineNumber << '\n';
+            return false;
+        }
+
+        if (!valueText.empty() && !parseDouble(valueText, result.value)) {
+            std::cerr << "Invalid value at results line "
+                      << lineNumber << '\n';
+            return false;
+        }
+
+        if (getField(row, header, "valid", result.benchmarkValid)) {
+            result.benchmarkValid = lower(trim(result.benchmarkValid));
+        }
+
+        if (getField(row, header, "capacity", capacityText) &&
+            !capacityText.empty()) {
+            if (!parseInteger(capacityText, result.capacity)) {
+                std::cerr << "Invalid capacity at results line "
+                          << lineNumber << '\n';
+                return false;
+            }
+        }
+
+        if (getField(row, header, "n", nText) && !nText.empty()) {
+            long long parsedN;
+
+            if (!parseInteger(nText, parsedN) ||
+                parsedN < 0 || parsedN > INT_MAX) {
+                std::cerr << "Invalid n at results line "
+                          << lineNumber << '\n';
+                return false;
+            }
+
+            result.n = static_cast<int>(parsedN);
+        }
+
+        Key key = {result.instance, result.algorithm};
+
+        if (!results.emplace(key, result).second) {
+            std::cerr << "Duplicate result row: "
+                      << result.instance << " / "
+                      << result.algorithm << '\n';
+            return false;
         }
     }
+
+    return true;
 }
 
-static void writeNotAttempted(std::ofstream& results, const Instance& instance,
-                              int n, const Algorithm& algorithm) {
-    results << instance.name << ',' << instance.family << ',' << n << ','
-            << instance.capacity << ',' << algorithm.name << ",not_attempted,,,,\n";
-    results.flush(); 
-}
+static bool loadSolutions(
+    const std::string& filename,
+    std::map<Key, std::string>& solutions
+) {
+    std::ifstream in(filename);
 
-static void appendSolution(std::ofstream& solutions, const Instance& instance,
-                           const Algorithm& algorithm, const Result& result) {
-    solutions << instance.name << ',' << algorithm.name << ',';
-    for (const Pick& pick : result.picks) {
-        solutions << pick.id << ':' << std::setprecision(17) << pick.fraction << ';';
-    }
-    solutions << '\n';
-    solutions.flush();
-}
-
-int main(int argc, char** argv) {
-    
-    if (argc == 3 && lower(argv[1]) == "--run") {
-        const Algorithm* algorithm = findAlgorithm(argv[2]);
-        if (!algorithm) return 1;
-        return runChild(*algorithm);
+    if (!in) {
+        std::cerr << "Cannot open " << filename << '\n';
+        return false;
     }
 
+    std::string line;
+
+    if (!std::getline(in, line)) {
+        std::cerr << "Empty solutions file.\n";
+        return false;
+    }
+
+    const auto header = makeHeader(parseCSVLine(line));
+
+    if (!header.count("instance") ||
+        !header.count("algorithm") ||
+        !header.count("items")) {
+        std::cerr << "solutions.csv must contain: "
+                     "instance,algorithm,items\n";
+        return false;
+    }
+
+    int lineNumber = 1;
+
+    while (std::getline(in, line)) {
+        ++lineNumber;
+
+        if (trim(line).empty()) continue;
+
+        const auto row = parseCSVLine(line);
+
+        std::string instance, algorithm, items;
+
+        if (!getField(row, header, "instance", instance) ||
+            !getField(row, header, "algorithm", algorithm) ||
+            !getField(row, header, "items", items)) {
+            std::cerr << "Invalid solutions row at line "
+                      << lineNumber << '\n';
+            return false;
+        }
+
+        Key key = {
+            trim(instance),
+            lower(trim(algorithm))
+        };
+
+        if (!solutions.emplace(key, items).second) {
+            std::cerr << "Duplicate solution row: "
+                      << key.first << " / " << key.second << '\n';
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Matches the benchmark's id:fraction; representation.
+static bool parsePicks(
+    const std::string& text,
+    std::vector<Pick>& picks
+) {
+    picks.clear();
+
+    std::stringstream stream(text);
+    std::string token;
+
+    while (std::getline(stream, token, ';')) {
+        token = trim(token);
+
+        if (token.empty()) continue;
+
+        const size_t colon = token.find(':');
+
+        if (colon == std::string::npos)
+            return false;
+
+        long long id;
+        double fraction;
+
+        if (!parseInteger(token.substr(0, colon), id) ||
+            !parseDouble(token.substr(colon + 1), fraction) ||
+            id < 0 || id > INT_MAX) {
+            return false;
+        }
+
+        picks.push_back({
+            static_cast<int>(id),
+            fraction
+        });
+    }
+
+    return true;
+}
+
+static Validation validateSolution(
+    const Instance& instance,
+    const ResultRow& result,
+    const std::string& solutionText
+) {
+    Validation validation;
+
+    validation.instance = instance.name;
+    validation.family = instance.family;
+    validation.algorithm = result.algorithm;
+    validation.benchmarkStatus = result.status;
+    validation.capacity = instance.capacity;
+    validation.reportedValue = result.value;
+
+    std::vector<std::string> errors;
+
+    const Algorithm* algorithm = findAlgorithm(result.algorithm);
+
+    if (!algorithm) {
+        validation.validationStatus = "ERROR";
+        validation.message = "Unknown algorithm name";
+        return validation;
+    }
+
+    if (result.capacity != -1 &&
+        result.capacity != instance.capacity) {
+        errors.push_back("Capacity differs from original instance");
+    }
+
+    std::vector<Pick> picks;
+
+    if (!parsePicks(solutionText, picks)) {
+        validation.validationStatus = "ERROR";
+        validation.message = "Invalid items field format";
+        return validation;
+    }
+
+    std::map<int, Item> itemsByID;
+
+    for (const Item& item : instance.items) {
+        if (!itemsByID.emplace(item.id, item).second) {
+            errors.push_back("Duplicate item ID in original instance");
+        }
+    }
+
+    std::set<int> selectedIDs;
+
+    long double totalWeight = 0.0L;
+    long double totalValue = 0.0L;
+
+    for (const Pick& pick : picks) {
+        if (!selectedIDs.insert(pick.id).second) {
+            errors.push_back(
+                "Duplicate selected item ID: " + std::to_string(pick.id)
+            );
+            continue;
+        }
+
+        auto itemIt = itemsByID.find(pick.id);
+
+        if (itemIt == itemsByID.end()) {
+            errors.push_back(
+                "Unknown selected item ID: " + std::to_string(pick.id)
+            );
+            continue;
+        }
+
+        if (!std::isfinite(pick.fraction) ||
+            pick.fraction <= 0.0 ||
+            pick.fraction > 1.0) {
+            errors.push_back(
+                "Invalid fraction for item " + std::to_string(pick.id)
+            );
+            continue;
+        }
+
+        if (!algorithm->fractional &&
+            std::abs(pick.fraction - 1.0) > 1e-9) {
+            errors.push_back(
+                "Fractional selection in 0/1 algorithm: " +
+                std::to_string(pick.id)
+            );
+            continue;
+        }
+
+        const Item& item = itemIt->second;
+
+        totalWeight +=
+            static_cast<long double>(item.weight) * pick.fraction;
+
+        totalValue +=
+            static_cast<long double>(item.value) * pick.fraction;
+    }
+
+    validation.totalWeight = static_cast<double>(totalWeight);
+    validation.calculatedValue = static_cast<double>(totalValue);
+
+    if (totalWeight > static_cast<long double>(instance.capacity) + 1e-9L) {
+        errors.push_back("Capacity exceeded");
+    }
+
+    const double tolerance =
+        1e-6 + 1e-9 * std::max(1.0, std::abs(result.value));
+
+    if (std::abs(validation.calculatedValue - result.value) > tolerance) {
+        errors.push_back("Reported value differs from recalculated value");
+    }
+
+    if (errors.empty()) {
+        validation.validationStatus = "VALID";
+        validation.message = "All checks passed";
+    } else {
+        validation.validationStatus = "INVALID";
+
+        for (size_t i = 0; i < errors.size(); ++i) {
+            if (i) validation.message += " | ";
+            validation.message += errors[i];
+        }
+    }
+
+    return validation;
+}
+
+static void writeValidation(
+    std::ofstream& out,
+    const Validation& v
+) {
+    out << csvEscape(v.instance) << ','
+        << csvEscape(v.family) << ','
+        << csvEscape(v.algorithm) << ','
+        << csvEscape(v.benchmarkStatus) << ','
+        << csvEscape(v.validationStatus) << ','
+        << std::setprecision(15) << v.reportedValue << ','
+        << v.calculatedValue << ','
+        << v.totalWeight << ','
+        << v.capacity << ','
+        << csvEscape(v.message) << '\n';
+}
+
+int main() {
     try {
-        if (argc != 2) {
-            std::cerr << "Usage: knapsack.exe <ALGORITHM_NAME>\n"
-                      << "Algorithms: DFS_RECURSIVE, DFS_ITERATIVE, BFS, DP_TOP_DOWN, "
-                         "DP_BOTTOM_UP, GREEDY_VALUE, GREEDY_WEIGHT, GREEDY_RATIO\n";
-            return 1;
-        }
-
-        const Algorithm* selected = findAlgorithm(argv[1]);
-        if (!selected) {
-            std::cerr << "Unknown algorithm: " << argv[1] << '\n';
-            std::cerr << "Available algorithms: DFS_RECURSIVE, DFS_ITERATIVE, BFS, "
-                         "DP_TOP_DOWN, DP_BOTTOM_UP, GREEDY_VALUE, GREEDY_WEIGHT, "
-                         "GREEDY_RATIO\n";
-            return 1;
-        }
-
         if (!fs::is_directory(DATASET_FOLDER)) {
-            throw std::runtime_error(std::string("dataset folder not found: ") + DATASET_FOLDER);
+            std::cerr << "Dataset folder not found: "
+                      << DATASET_FOLDER << '\n';
+            return 1;
         }
 
-        std::set<std::string> completed;
-        std::map<std::string, GroupState> stoppedGroups;
-        readPrevious(RESULTS_FILE, completed, stoppedGroups);
+        std::map<Key, ResultRow> results;
+        std::map<Key, std::string> solutions;
 
-        const bool newResults = !fs::exists(RESULTS_FILE) || fs::file_size(RESULTS_FILE) == 0;
-        const bool newSolutions = !fs::exists(SOLUTIONS_FILE) || fs::file_size(SOLUTIONS_FILE) == 0;
-        std::ofstream results(RESULTS_FILE, std::ios::app);
-        std::ofstream solutions(SOLUTIONS_FILE, std::ios::app);
-        if (!results || !solutions) throw std::runtime_error("cannot open CSV output files");
-        if (newResults) {
-            results << "instance,family,n,capacity,algorithm,status,time_ms,memory_mb,value,valid\n";
-            results.flush();
-        }
-        if (newSolutions) {
-            solutions << "instance,algorithm,items\n";
-            solutions.flush();
+        if (!loadResults(RESULTS_FILE, results)) return 1;
+        if (!loadSolutions(SOLUTIONS_FILE, solutions)) return 1;
+
+        std::ofstream validationFile("validation.csv");
+        std::ofstream errorsFile("validation_errors.csv");
+
+        if (!validationFile || !errorsFile) {
+            std::cerr << "Cannot create validation output files.\n";
+            return 1;
         }
 
-        bool sawTimeout = false;
-        bool sawMemoryLimit = false;
-        std::size_t totalInstances = 0;
-        std::size_t processedInstances = 0;
+        const std::string header =
+            "instance,family,algorithm,benchmark_status,"
+            "validation_status,reported_value,calculated_value,"
+            "total_weight,capacity,message\n";
 
-        for (const auto& [n, folder] : findFolders(DATASET_FOLDER)) {
+        validationFile << header;
+        errorsFile << header;
 
-            {
-                std::vector<Instance> batch = loadInstances(folder);
-                totalInstances += batch.size();
-                std::map<std::string, int> familyIndex;
+        std::set<Key> processedResults;
+        std::set<Key> processedSolutions;
 
-                std::cout << "\nLoading " << batch.size() << " instances from "
-                          << folder << " for " << selected->name << "\n";
+        size_t totalInstances = 0;
+        size_t successful = 0;
+        size_t valid = 0;
+        size_t invalid = 0;
+        size_t missingSolutions = 0;
+        size_t unsuccessful = 0;
+        size_t missingResults = 0;
 
-                for (const Instance& instance : batch) {
-                    ++processedInstances;
-                    const std::string doneKey = instance.name + "|" + selected->name;
-                    const std::string groupKey = std::string(selected->name) + "|" + instance.family;
-                    const int familyPosition = familyIndex[instance.family]++;
+        const auto folders = findFolders(DATASET_FOLDER);
 
-                    if (completed.count(doneKey)) continue;
-                    if (stoppedGroups[groupKey].stopped) {
-                        writeNotAttempted(results, instance, n, *selected);
-                        completed.insert(doneKey);
+        if (folders.empty()) {
+            std::cerr << "No knapsack_n folders found.\n";
+            return 1;
+        }
+
+        std::cout << "Found " << folders.size()
+                  << " dataset folders.\n";
+
+        // Same batch/folder order as the benchmark.
+        for (const auto& [n, folder] : folders) {
+            std::cout << "\nLoading batch: " << folder
+                      << " (n=" << n << ")\n";
+
+            // Reuse the original loader. Do not reimplement it.
+            std::vector<Instance> batch = loadInstances(folder);
+
+            std::cout << "Loaded " << batch.size()
+                      << " instances.\n";
+
+            totalInstances += batch.size();
+
+            // Same family position logic as the benchmark.
+            std::map<std::string, int> familyIndex;
+
+            for (const Instance& instance : batch) {
+                const int familyPosition = familyIndex[instance.family]++;
+
+                (void)familyPosition;
+
+                for (const Algorithm& algorithm : algorithms) {
+                    const Key key = {instance.name, algorithm.name};
+
+                    auto resultIt = results.find(key);
+
+                    if (resultIt == results.end()) {
+                        ++missingResults;
                         continue;
                     }
 
-                    std::cout << '[' << processedInstances << "] " << instance.name
-                              << " n=" << n << " family=" << instance.family
-                              << " : " << selected->name << " ... " << std::flush;
+                    processedResults.insert(key);
 
-                    const Outcome outcome = runWithLimit(*selected, instance);
-                    std::cout << outcome.status;
-                    if (outcome.status == "ok") {
-                        std::cout << " | " << outcome.timeMs << " ms | "
-                                  << outcome.memoryMb << " MB";
+                    const ResultRow& result = resultIt->second;
+
+                    Validation v;
+                    v.instance = instance.name;
+                    v.family = instance.family;
+                    v.algorithm = algorithm.name;
+                    v.benchmarkStatus = result.status;
+                    v.capacity = instance.capacity;
+                    v.reportedValue = result.value;
+
+                    if (result.status != "ok") {
+                        v.validationStatus = "NOT_APPLICABLE";
+                        v.message = "Algorithm did not complete successfully";
+                        ++unsuccessful;
+
+                        writeValidation(validationFile, v);
+                        continue;
                     }
-                    std::cout << '\n';
 
-                    results << instance.name << ',' << instance.family << ',' << n << ','
-                            << instance.capacity << ',' << selected->name << ','
-                            << outcome.status << ',';
+                    ++successful;
 
-                    if (outcome.status == "ok") {
-                        const bool valid = isValid(instance, outcome.result, selected->fractional);
-                        results << std::setprecision(12) << outcome.timeMs << ','
-                                << outcome.memoryMb << ',' << outcome.result.value << ','
-                                << (valid ? "true" : "false") << '\n';
+                    auto solutionIt = solutions.find(key);
 
-                        if (familyPosition < SAVED_SOLUTIONS_PER_FAMILY) {
-                            appendSolution(solutions, instance, *selected, outcome.result);
-                        }
+                    // The benchmark saves only one solution per family
+                    // in each folder. Other successful rows are expected
+                    // to have no solution record.
+                    if (solutionIt == solutions.end()) {
+                        v.validationStatus = "NOT_SAVED";
+                        v.message =
+                            "Successful execution; solution was not saved "
+                            "by SAVED_SOLUTIONS_PER_FAMILY policy";
+
+                        ++missingSolutions;
+                        writeValidation(validationFile, v);
+                        continue;
+                    }
+
+                    processedSolutions.insert(key);
+
+                    v = validateSolution(
+                        instance,
+                        result,
+                        solutionIt->second
+                    );
+
+                    if (v.validationStatus == "VALID") {
+                        ++valid;
                     } else {
-                        results << ',' << outcome.memoryMb << ",,\n";
+                        ++invalid;
+                        writeValidation(errorsFile, v);
                     }
-                    results.flush();
-                    completed.insert(doneKey);
 
-                    if (outcome.status == "timeout") {
-                        sawTimeout = true;
-                        stoppedGroups[groupKey].stopped = true;
-                        std::cout << "Stopping " << selected->name << " for family "
-                                  << instance.family << " at n=" << n
-                                  << " because of timeout.\n";
-                    } else if (outcome.status == "out_of_memory") {
-                        sawMemoryLimit = true;
-                        stoppedGroups[groupKey].stopped = true;
-                        std::cout << "Stopping " << selected->name << " for family "
-                                  << instance.family << " at n=" << n
-                                  << " because of memory limit.\n";
-                    }
+                    writeValidation(validationFile, v);
                 }
-            } 
+            }
+
+            std::cout << "Finished batch n=" << n << ".\n";
         }
 
-        std::remove(INPUT_FILE);
-        std::remove(OUTPUT_FILE);
-        std::cout << "\nFinished " << selected->name << ".\n";
-        if (sawMemoryLimit) return 3;
-        if (sawTimeout) return 2;
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << "Benchmark error: " << error.what() << '\n';
+        // Detect results referring to instances that were not loaded.
+        size_t orphanResults = 0;
+
+        for (const auto& [key, result] : results) {
+            if (!processedResults.count(key)) {
+                ++orphanResults;
+                std::cerr << "WARNING: result not matched to dataset: "
+                          << key.first << " / " << key.second << '\n';
+            }
+        }
+
+        size_t orphanSolutions = 0;
+
+        for (const auto& [key, solution] : solutions) {
+            if (!processedSolutions.count(key)) {
+                ++orphanSolutions;
+                std::cerr << "WARNING: solution not matched to a "
+                             "successful dataset result: "
+                          << key.first << " / " << key.second << '\n';
+            }
+        }
+
+        std::ofstream summaryFile("validation_summary.csv");
+
+        if (!summaryFile) {
+            std::cerr << "Cannot create validation_summary.csv\n";
+            return 1;
+        }
+
+        summaryFile << "metric,count\n";
+        summaryFile << "folders," << folders.size() << '\n';
+        summaryFile << "instances_loaded," << totalInstances << '\n';
+        summaryFile << "result_rows," << results.size() << '\n';
+        summaryFile << "successful_executions," << successful << '\n';
+        summaryFile << "valid_saved_solutions," << valid << '\n';
+        summaryFile << "invalid_saved_solutions," << invalid << '\n';
+        summaryFile << "successful_without_saved_solution,"
+                    << missingSolutions << '\n';
+        summaryFile << "unsuccessful_executions," << unsuccessful << '\n';
+        summaryFile << "missing_result_rows," << missingResults << '\n';
+        summaryFile << "unmatched_result_rows," << orphanResults << '\n';
+        summaryFile << "unmatched_solution_rows," << orphanSolutions << '\n';
+
+        std::cout << "\n========== VALIDATION SUMMARY ==========\n";
+        std::cout << "Folders processed:             " << folders.size() << '\n';
+        std::cout << "Instances loaded:              " << totalInstances << '\n';
+        std::cout << "Result rows:                   " << results.size() << '\n';
+        std::cout << "Successful executions:         " << successful << '\n';
+        std::cout << "Valid saved solutions:         " << valid << '\n';
+        std::cout << "Invalid saved solutions:       " << invalid << '\n';
+        std::cout << "Successful, solution not saved:" << missingSolutions << '\n';
+        std::cout << "Unsuccessful executions:       " << unsuccessful << '\n';
+        std::cout << "Missing result rows:           " << missingResults << '\n';
+        std::cout << "Unmatched result rows:         " << orphanResults << '\n';
+        std::cout << "Unmatched solution rows:       " << orphanSolutions << '\n';
+
+        std::cout << "\nGenerated:\n"
+                  << "  validation.csv\n"
+                  << "  validation_errors.csv\n"
+                  << "  validation_summary.csv\n";
+
+        std::cout << "========================================\n";
+
+        return invalid == 0 &&
+               orphanResults == 0 &&
+               orphanSolutions == 0 ? 0 : 2;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Validation error: " << e.what() << '\n';
         return 1;
     }
 }
